@@ -46,6 +46,19 @@ export async function runAction(
   return await response.json()
 }
 
+/** 按原入口补录本行字段（例如处置经办、交接单编号），再执行动作。 */
+export async function updateEntry(
+  key: string,
+  id: number,
+  values: Record<string, string>,
+): Promise<ActionResult> {
+  const response = await request(`/api/${key}/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ values }),
+  })
+  return await response.json()
+}
+
 export async function downloadEntries(
   key: string,
   filters: Record<string, string> = {},

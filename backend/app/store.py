@@ -10,6 +10,20 @@ import sqlite3
 from app.seed import SEED_ROWS
 
 
+class Transaction:
+    """一次事务里可以改多个模块，退出时统一提交，避免跨模块更新丢写。"""
+
+    def __init__(self, db):
+        self.db = db
+        self.records: dict[str, list[dict]] = {}
+        self.dirty: set[str] = set()
+
+    def load(self, module: str, reader) -> list[dict]:
+        if module not in self.records:
+            self.records[module] = reader(self.db, module)
+        return self.records[module]
+
+
 class Store:
     def __init__(self):
         self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
@@ -32,16 +46,28 @@ class Store:
 
     @contextmanager
     def edit(self, module):
+        current = self.active.get()
+        if current is not None:
+            # 复用外层事务：同一事务里读到的其他模块也保持首次快照。
+            records = current.load(module, self.read)
+            current.dirty.add(module)
+            yield records
+            return
+
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            transaction = Transaction(db)
+            token = self.active.set(transaction)
             try:
-                yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                records = transaction.load(module, self.read)
+                transaction.dirty.add(module)
+                yield records
+                for name in sorted(transaction.dirty):
+                    db.execute(
+                        "INSERT INTO modules(name, records) VALUES (?,?) "
+                        "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+                        (name, json.dumps(transaction.records[name], ensure_ascii=False)),
+                    )
             finally:
                 self.active.reset(token)
 
@@ -57,9 +83,9 @@ class Store:
 
     def rows(self, module):
         active = self.active.get()
-        if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+        if active is not None:
+            # 事务内各模块共享首次快照；稍后 edit 同一模块时改动会随事务提交。
+            return active.load(module, self.read)
         with closing(self.connect()) as db:
             return self.read(db, module)
 

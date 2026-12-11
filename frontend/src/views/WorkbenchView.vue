@@ -60,6 +60,16 @@
             >
               {{ action }}
             </button>
+            <button
+              v-for="query in meta.rowQueries || []"
+              :key="query.label"
+              class="link"
+              type="button"
+              :data-testid="`query-${row.id}-${query.label}`"
+              @click="fetchRowQuery(query.endpoint, row[query.param])"
+            >
+              {{ query.label }}
+            </button>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -86,14 +96,37 @@
       </form>
     </div>
 
+    <div v-if="pendingAction" class="modal-backdrop" data-testid="action-modal">
+      <form class="modal" @submit.prevent="submitActionInput">
+        <h3>{{ pendingAction.action }}：{{ pendingAction.row[meta.fields[1]] ?? '' }}</h3>
+        <p class="page-desc">
+          按样本编号和检测项目办理，补录的字段会写入本行，处置记载据此落到实际经办。
+        </p>        <label v-for="field in pendingAction.input.fields" :key="field" class="create-field">
+          <span>{{ pendingAction.input.labels?.[field] || field }}</span>
+          <input
+            v-model="actionValues[field]"
+            :data-testid="`action-input-${field}`"
+            :required="field !== '处置日期' && field !== '处置方式'"
+          />
+        </label>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="pendingAction = null">取消</button>
+          <button class="btn primary" data-testid="submit-action-input" type="submit" :disabled="creating">
+            {{ creating ? '提交中…' : `确认${pendingAction.action}` }}
+          </button>
+        </div>
+      </form>
+    </div>
+
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
+      <span v-if="actionMessage" class="ok-text" data-testid="action-message">{{ actionMessage }}</span>
       <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
     </footer>
 
-    <div v-if="crossLinks.length" class="cross-module">
+    <div v-if="crossLinks.length || crossResult" class="cross-module">
       <h3>跨模块联动</h3>
-      <div class="cross-grid">
+      <div v-if="crossLinks.length" class="cross-grid">
         <article v-for="link in crossLinks" :key="link.label" class="cross-card">
           <h4>{{ link.label }}</h4>
           <button class="btn small" data-testid="cross-fetch" type="button" @click="fetchCrossData(link.endpoint)">
@@ -115,9 +148,10 @@ import {
   listEntries,
   moduleMeta,
   runAction as applyAction,
+  updateEntry,
   CROSS_MODULE_MAP,
 } from '@/api/backend-service'
-import type { EntryRow } from '@/data/types'
+import type { ActionInput, EntryRow } from '@/data/types'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -129,13 +163,24 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const pendingAction = ref<{ action: string; row: EntryRow; input: ActionInput } | null>(null)
+const actionValues = ref<Record<string, string>>({})
+const actionMessage = ref('')
+const pendingCount = computed(() => {
+  const status = meta.metricStatuses?.[0] ?? meta.statuses[1]
+  return rows.value.filter((row) => String(row.status) === status).length
+})
+const doneCount = computed(() => {
+  const fallback = meta.statuses.includes('已确认')
+    ? '已确认'
+    : meta.statuses[meta.statuses.length - 1]
+  const status = meta.metricStatuses?.[1] ?? fallback
+  return rows.value.filter((row) => String(row.status) === status).length
+})
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
-  { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
-  {
-    label: meta.metrics[2],
-    value: rows.value.filter((row) => row.status === (meta.statuses.includes('已确认') ? '已确认' : meta.statuses[meta.statuses.length - 1])).length,
-  },
+  { label: meta.metrics[1], value: pendingCount.value },
+  { label: meta.metrics[2], value: doneCount.value },
 ])
 const statusSummary = computed(() =>
   meta.statuses.map((status) => ({
@@ -181,12 +226,49 @@ async function submitCreate() {
 
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  const input = meta.actionInputs?.[action]
+  if (input) {
+    // 输入型动作先把交接单和经办字段补进本行，再走原动作入口。
+    actionValues.value = { ...(input.defaults || {}) }
+    for (const field of input.fields) {
+      if (row[field] !== undefined && row[field] !== null) {
+        actionValues.value[field] = String(row[field])
+      }
+    }
+    pendingAction.value = { action, row, input }
+    return
+  }
+  await applyActionNow(action, row, {})
+}
+
+function cancelActionInput() {
+  pendingAction.value = null
+}
+
+async function submitActionInput() {
+  if (!pendingAction.value) return
+  const { action, row } = pendingAction.value
+  await applyActionNow(action, row, { ...actionValues.value })
+  if (!errorMessage.value) pendingAction.value = null
+}
+
+async function applyActionNow(action: string, row: EntryRow, values: Record<string, string>) {
+  creating.value = true
+  errorMessage.value = ''
   try {
+    if (Object.keys(values).length) {
+      // 先按原入口把实际经办和交接单号补到本行，再走同一个动作入口。
+      const saved = await updateEntry(meta.key, Number(row.id), values)
+      if (!saved.ok) throw new Error(saved.message)
+    }
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
+    actionMessage.value = result.message
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
+  } finally {
+    creating.value = false
   }
 }
 
@@ -209,7 +291,10 @@ onMounted(reload)
 // ---- 跨模块联动 ----
 import { request } from '@/api/client'
 
-const crossLinks = CROSS_MODULE_MAP[props.moduleKey] || []
+const crossLinks = [
+  ...(CROSS_MODULE_MAP[props.moduleKey] || []),
+  ...(meta.extraLinks || []),
+]
 const crossResult = ref<Record<string, unknown> | null>(null)
 
 const formattedResult = computed(() => {
@@ -217,12 +302,22 @@ const formattedResult = computed(() => {
   return JSON.stringify(crossResult.value, null, 2)
 })
 
+async function fetchRowQuery(endpoint: string, value: string | number | boolean) {
+  if (!value) {
+    errorMessage.value = '本行缺少编号，无法回看样本归属'
+    return
+  }
+  await fetchCrossData(`${endpoint}/${value}`)
+}
+
 async function fetchCrossData(endpoint: string) {
   errorMessage.value = ''
   try {
     const id = rows.value.length > 0 ? String(rows.value[0].id) : '1'
     let url = `/api/business/${endpoint}`
-    if (!endpoint.includes('dashboard') && !endpoint.includes('freeze') && !endpoint.includes('hold-plan')) {
+    const fixed = endpoint.includes('dashboard') || endpoint.includes('freeze')
+      || endpoint.includes('hold-plan') || endpoint.includes('/')
+    if (!fixed) {
       url = `${url}/${id}`
     }
     const response = await request(url)

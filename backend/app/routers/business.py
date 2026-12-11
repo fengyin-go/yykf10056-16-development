@@ -68,6 +68,18 @@ def pesticide_to_quality(pesticide_id: int):
     return result
 
 
+@router.get("/sample-disposal/{pesticide_id}")
+def sample_disposal(pesticide_id: int):
+    """植保记录 → 原田样品处置检查：交接单、有效结果、实际经办是否齐备"""
+    svc = SERVICES.get("pesticide")
+    if not svc:
+        raise HTTPException(500, "pesticide 服务未就绪")
+    result = svc.disposal_check(pesticide_id)
+    if not result.get("ok"):
+        raise HTTPException(404, result.get("error", "处置检查失败"))
+    return result
+
+
 @router.get("/harvest-storage/{harvest_id}")
 def harvest_to_storage(harvest_id: int):
     """收割完成 → 仓储入库建议"""
@@ -129,3 +141,27 @@ def handover_freeze():
     if not svc:
         raise HTTPException(500, "handover 服务未就绪")
     return svc.freeze_incomplete()
+
+
+@router.get("/quality-report/{quality_id}")
+def quality_report(quality_id: int):
+    """品质检测 → 按样本回看归属授权、待核对报告和原实测事实"""
+    svc = SERVICES.get("quality")
+    if not svc:
+        raise HTTPException(500, "quality 服务未就绪")
+    result = svc.report_view(quality_id)
+    if not result.get("ok"):
+        raise HTTPException(404, result.get("error", "报告不存在"))
+    return result
+
+
+@router.get("/transfer-scope/{transfer_no}")
+def transfer_scope(transfer_no: str):
+    """样本转检交接单 → 实际覆盖范围与留在原组的样本"""
+    svc = SERVICES.get("transfer")
+    if not svc:
+        raise HTTPException(500, "transfer 服务未就绪")
+    result = svc.batch_scope(transfer_no)
+    if not result.get("ok"):
+        raise HTTPException(404, result.get("error", "交接单不存在"))
+    return result

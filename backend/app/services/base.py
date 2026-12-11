@@ -44,25 +44,51 @@ class BaseModuleService:
     def get_entry(self, entry_id: int) -> dict[str, Any] | None:
         return store.find(self.MODULE, entry_id)
 
-    def create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
+    def create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str], str]:
         with store.edit(self.MODULE):
             return self._create_entry(values)
 
-    def _create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
+    def _create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str], str]:
         missing = [
             field for field in self.REQUIRED_FIELDS
             if not str(values.get(field) or "").strip()
         ]
         if missing:
-            return None, missing
+            return None, missing, ""
         rows = store.rows(self.MODULE)
         entry = {"id": max((int(row.get("id", 0)) for row in rows), default=0) + 1}
         entry.update({field: values.get(field) for field in self.LIST_FIELDS})
         entry["status"] = self.STATUS_ORDER[0]
         entry["pending"] = True
         entry["abnormal"] = False
-        rows.append(entry)
-        return entry, []
+        entry, missing, message = self._prepare_create(entry, values)
+        if entry is None:
+            return None, missing, message
+        # 子类返回已存在的记录时不再追加，避免重试生成第二份。
+        if not any(row.get("id") == entry.get("id") for row in rows):
+            rows.append(entry)
+        return entry, missing, message or f"{self.ENTITY}已登记"
+
+    def _prepare_create(
+        self, entry: dict[str, Any], values: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, list[str], str]:
+        """子类在落库前补默认值或做重复校验；返回已存在记录即视为沿用原记录。"""
+        return entry, [], ""
+
+    def update_entry(self, entry_id: int, values: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+        """按原入口补录本行字段；不允许借更新绕过动作里的业务校验。"""
+        with store.edit(self.MODULE):
+            entry = store.find(self.MODULE, entry_id)
+            if entry is None:
+                return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+            entry, message = self._apply_update(entry, values)
+            return entry, message
+
+    def _apply_update(self, entry: dict[str, Any], values: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+        for field, value in values.items():
+            if field in self.LIST_FIELDS:
+                entry[field] = value
+        return entry, f"{self.ENTITY}已更新"
 
     def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         with store.edit(self.MODULE):
@@ -86,6 +112,8 @@ class BaseModuleService:
         entry["status"] = target
         entry["pending"] = target not in ("已确认", self.STATUS_ORDER[-1])
         entry["abnormal"] = action in self.NEGATIVE_ACTIONS
+        if target == self.STATUS_ORDER[-1]:
+            entry["pending"] = False
         return entry, f"{self.ENTITY}已{action}"
 
     def domain_snapshot(self) -> dict[str, Any]:
